@@ -39,3 +39,10 @@ Currently there is no funding of this work. It is developed by the author follow
 
 ### License
 This is free software, published under the General Public License v3.0.
+
+## Waypoint in the 3D view
+
+`<ros_waypoint topic=""/>` in a scenario draws the waypoint the vehicle is going to (pink arrow).
+
+- Waypoints are in the vehicle's odometry, which drifts. The arrow is drawn relative to the vehicle, so the vehicle ends up where the arrow is. This needs `<ros_landmark_frames map_frame="" world_frame=""/>` and `odom -> base_link` on `/tf`; without them the odometry is taken as the true position.
+- An arrow stays until the vehicle has reached it, or has been closest to it and moves away. The next waypoint may have been sent earlier than that.

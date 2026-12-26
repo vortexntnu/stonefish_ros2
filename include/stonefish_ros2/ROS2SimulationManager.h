@@ -135,7 +135,7 @@ namespace sf
         SceneLaunchers& getLaunchers();
         //! Shows the waypoint the vehicle is going to (<ros_waypoint topic=""/>).
         void SubscribeWaypoint(const std::string& topic);
-        //! The latest waypoint pose, in the world frame; false if none has been received.
+        //! The latest waypoint pose, where the drone will really go, until it has been there; false if none has been received.
         bool getWaypoint(Transform& pose);
         //! Shows the landmark server's frames (<ros_landmark_frames map_frame="" world_frame=""/>):
         //! every frame on /tf that hangs off map_frame or world_frame, put into world_frame (odom, the
@@ -205,7 +205,9 @@ namespace sf
         std::unique_ptr<SceneLandmarks> landmarks_;
         std::unique_ptr<SceneLaunchers> launchers_;
         rclcpp::Subscription<vortex_msgs::msg::Waypoint>::SharedPtr waypointSub_;
-        std::optional<Transform> waypoint_;
+        std::optional<Transform> newestWaypoint_;
+        std::optional<Transform> waypoint_;       //!< the one drawn
+        Scalar closest_ = BT_LARGE_FLOAT;         //!< [m] the drone has been to it
         std::mutex waypointMutex_;
         Vector3 startPosition_;
         Scalar startYaw_ = 0;
@@ -214,6 +216,10 @@ namespace sf
         std::string mapFrame_, worldFrame_;
         struct TfFrame { std::string parent; Transform pose; double stamp; };
         std::map<std::string, TfFrame> tfFrames_; //!< child -> (parent, pose in parent, receive time)
+        std::optional<TfFrame> vehicleInOdom_;    //!< the drone where its odometry has it
+        std::optional<TfFrame> odomToSim_;        //!< smoothed, stamp: when it was last worked out
+        //! From the drone's odometry to the simulated world. Call with waypointMutex_ held.
+        Transform OdomToSim();
         std::map<std::string, rclcpp::ServiceBase::SharedPtr> srvs_;
         std::map<std::string, rclcpp::PublisherBase::SharedPtr> pubs_;
         std::map<std::string, rclcpp::SubscriptionBase::SharedPtr> subs_;
