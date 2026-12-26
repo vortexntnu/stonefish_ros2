@@ -39,3 +39,14 @@ Currently there is no funding of this work. It is developed by the author follow
 
 ### License
 This is free software, published under the General Public License v3.0.
+
+## Route in the 3D view
+
+`<ros_waypoint topic="/orca/current_waypoint"/>` in a scenario draws where the vehicle is going:
+
+- A line to the waypoint it is on its way to (X), with a line down from the surface that shows the depth. It moves on to the next one when the waypoint manager does. Corners count as reached within their tolerance, so there that is a little before the vehicle is on top of it.
+- Dashes through the waypoints after it (o), and an arrow at the last one: only there does the vehicle stop and turn to the heading.
+
+The waypoints after it come from `/orca/current_waypoint/route` (`nav_msgs/Path`): all that are still to come, sent again when one is passed, empty when there are none. Without that topic only the waypoint (`vortex_msgs/Waypoint`) is drawn.
+
+Both are in the vehicle's odometry, which drifts. The route is drawn relative to the vehicle, so the vehicle ends up where the waypoint is drawn. This needs `<ros_landmark_frames map_frame="" world_frame=""/>` and `odom -> base_link` on `/tf`; without them the odometry is taken as the true position.

@@ -180,12 +180,23 @@ SceneLandmarks& ROS2SimulationManager::getLandmarks()
 
 void ROS2SimulationManager::SubscribeWaypoint(const std::string& topic)
 {
-    // The waypoint is published in the odom frame, which is the simulator's world frame
+    // Both are published in the odom frame, see OdomToSim
+    auto toTransform = [](const geometry_msgs::msg::Pose& p) {
+        return Transform(Quaternion(p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w), Vector3(p.position.x, p.position.y, p.position.z));
+    };
     waypointSub_ = nh_->create_subscription<vortex_msgs::msg::Waypoint>(topic, rclcpp::QoS(10).best_effort(),
-        [this](const vortex_msgs::msg::Waypoint::SharedPtr msg) {
+        [this, toTransform](const vortex_msgs::msg::Waypoint::SharedPtr msg) {
             std::lock_guard<std::mutex> lock(waypointMutex_);
-            const auto& q = msg->pose.orientation;
-            waypoint_ = Transform(Quaternion(q.x, q.y, q.z, q.w), Vector3(msg->pose.position.x, msg->pose.position.y, msg->pose.position.z));
+            if(!hasRoute_)
+                newestRoute_ = {toTransform(msg->pose)};
+        });
+    routeSub_ = nh_->create_subscription<nav_msgs::msg::Path>(topic + "/route", rclcpp::QoS(10).reliable(),
+        [this, toTransform](const nav_msgs::msg::Path::SharedPtr msg) {
+            std::lock_guard<std::mutex> lock(waypointMutex_);
+            hasRoute_ = true;
+            newestRoute_.clear();
+            for(const auto& p : msg->poses)
+                newestRoute_.push_back(toTransform(p.pose));
         });
 }
 
@@ -232,13 +243,56 @@ bool ROS2SimulationManager::WritePremap(const std::string& path)
     return true;
 }
 
-bool ROS2SimulationManager::getWaypoint(Transform& pose)
+std::vector<Transform> ROS2SimulationManager::getRoute(std::optional<Vector3>& vehicle)
 {
     std::lock_guard<std::mutex> lock(waypointMutex_);
-    if(!waypoint_)
-        return false;
-    pose = *waypoint_;
-    return true;
+    Robot* robot = getRobot(mapFrame_.substr(0, mapFrame_.rfind('/')));
+    if(robot != nullptr)
+        vehicle = robot->getTransform().getOrigin();
+    // The same route sent again with its points a bit further on (the prop was seen better) slides
+    // there, another one is shown at once
+    bool same = route_.size() == newestRoute_.size();
+    for(size_t i = 0; same && i < route_.size(); ++i)
+        same = route_[i].getOrigin().distance(newestRoute_[i].getOrigin()) < 0.5; // [m]
+    if(!same)
+        route_ = newestRoute_;
+    double now = nh_->get_clock()->now().seconds();
+    Scalar k = 1.0 - std::exp(std::min(0.0, 3.0 * (routeDrawn_ - now)));
+    routeDrawn_ = now;
+    Transform toSim = OdomToSim();
+    std::vector<Transform> out;
+    for(size_t i = 0; i < route_.size(); ++i)
+    {
+        route_[i].setOrigin(route_[i].getOrigin().lerp(newestRoute_[i].getOrigin(), k));
+        route_[i].setRotation(route_[i].getRotation().slerp(newestRoute_[i].getRotation(), k));
+        out.push_back(toSim * route_[i]);
+    }
+    return out;
+}
+
+Transform ROS2SimulationManager::OdomToSim()
+{
+    // The drone drives relative to itself, on an odometry that drifts away from the simulated world.
+    // What it aims at is therefore drawn relative to the drone: moved by where the drone really is
+    // versus where its odometry says it is. It then reaches a waypoint where the waypoint is drawn.
+    double now = nh_->get_clock()->now().seconds();
+    Robot* robot = getRobot(mapFrame_.substr(0, mapFrame_.rfind('/')));
+    if(robot == nullptr || !vehicleInOdom_ || now - vehicleInOdom_->stamp > 1.0)
+        return Transform::getIdentity();
+    Transform raw = robot->getTransform() * vehicleInOdom_->pose.inverse();
+    if(!odomToSim_ || now - odomToSim_->stamp > 1.0)
+    {
+        odomToSim_ = {worldFrame_, raw, now};
+        return raw;
+    }
+    // Drift changes slowly, but the true pose and the odometry are not from the same instant:
+    // smoothed over about a second, or everything shakes while the drone moves
+    Scalar k = 1.0 - std::exp(odomToSim_->stamp - now);
+    Transform& T = odomToSim_->pose;
+    T.setOrigin(T.getOrigin().lerp(raw.getOrigin(), k));
+    T.setRotation(T.getRotation().slerp(raw.getRotation(), k));
+    odomToSim_->stamp = now;
+    return T;
 }
 
 void ROS2SimulationManager::SubscribeLandmarkFrames(const std::string& mapFrame, const std::string& worldFrame)
@@ -254,11 +308,13 @@ void ROS2SimulationManager::SubscribeLandmarkFrames(const std::string& mapFrame,
             std::lock_guard<std::mutex> lock(waypointMutex_);
             for(const auto& t : msg->transforms)
             {
-                if(t.child_frame_id == vehicle) // the drone itself, and with it all its links
-                    continue;
                 const auto& q = t.transform.rotation;
                 const auto& v = t.transform.translation;
-                tfFrames_[t.child_frame_id] = {t.header.frame_id, Transform(Quaternion(q.x, q.y, q.z, q.w), Vector3(v.x, v.y, v.z)), now};
+                TfFrame frame{t.header.frame_id, Transform(Quaternion(q.x, q.y, q.z, q.w), Vector3(v.x, v.y, v.z)), now};
+                if(t.child_frame_id != vehicle)
+                    tfFrames_[t.child_frame_id] = frame;
+                else if(t.header.frame_id == worldFrame_) // not drawn, and neither are the links on it
+                    vehicleInOdom_ = frame;
             }
         });
 }
@@ -306,6 +362,9 @@ std::map<std::string, Transform> ROS2SimulationManager::getLandmarkFrames()
         std::string shortName = name.rfind(prefix, 0) == 0 ? name.substr(prefix.size()) : name;
         out[shortName] = pose;
     }
+    Transform toSim = OdomToSim();
+    for(auto& [name, pose] : out)
+        pose = toSim * pose;
     return out;
 }
 

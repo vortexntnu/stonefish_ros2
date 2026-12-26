@@ -1051,39 +1051,67 @@ void SceneEditor::DrawPoses()
     OpenGLState::BindVertexArray(guiVertexArray);
 }
 
-void SceneEditor::DrawWaypoint()
+void SceneEditor::DrawRoute()
 {
-    // Where the vehicle is going: an arrow along the waypoint's heading (its x axis), and a line down
-    // from the surface to show its depth. Main window only, so it never shows in the camera images.
-    Transform pose;
-    float sx, sy;
-    if(!sim_->getWaypoint(pose) || !ToScreen(pose.getOrigin(), sx, sy))
+    // Where the vehicle is going: a line to the waypoint it is on its way to, dashes through the ones
+    // after it, and an arrow at the last one only, as that is where it stops and turns to the heading.
+    // Main window only, so it never shows in the camera images.
+    std::optional<Vector3> vehicle;
+    std::vector<Transform> route = sim_->getRoute(vehicle);
+    if(route.empty())
         return;
-    Vector3 w = pose.getOrigin();
-    Vector3 forward = pose.getBasis().getColumn(0);
-    Vector3 side = pose.getBasis().getColumn(1);
     auto gl = [](const Vector3& v) { return glm::vec3((float)v.getX(), (float)v.getY(), (float)v.getZ()); };
+    std::vector<glm::vec3> now, later;
+    Vector3 w = route.front().getOrigin();
+    if(vehicle)
+        now.insert(now.end(), {gl(*vehicle), gl(w)});
+    now.insert(now.end(), {gl(Vector3(w.getX(), w.getY(), 0)), gl(w)}); // down from the surface, shows the depth
+    for(size_t i = 1; i < route.size(); ++i)
+    {
+        Vector3 a = route[i - 1].getOrigin(), b = route[i].getOrigin();
+        const Scalar dash = 0.15; // [m]
+        Scalar length = a.distance(b);
+        for(Scalar s = 0; s < length && length < 200.0; s += 2 * dash)
+            later.insert(later.end(), {gl(a.lerp(b, s / length)), gl(a.lerp(b, std::min(Scalar(1), (s + dash) / length)))});
+    }
+    Vector3 end = route.back().getOrigin();
+    Vector3 forward = route.back().getBasis().getColumn(0);
+    Vector3 side = route.back().getBasis().getColumn(1);
     const Scalar L = 0.6; // [m] arrow length
-    std::vector<glm::vec3> lines = {
-        gl(Vector3(w.getX(), w.getY(), 0)), gl(w),                               // depth line
-        gl(w), gl(w + forward * L),                                                // shaft
-        gl(w + forward * L), gl(w + forward * (L * 0.75) + side * (L * 0.15)),    // head
-        gl(w + forward * L), gl(w + forward * (L * 0.75) - side * (L * 0.15)),
-    };
+    std::vector<glm::vec3>& arrow = route.size() == 1 ? now : later;
+    arrow.insert(arrow.end(), {gl(end), gl(end + forward * L),
+                               gl(end + forward * L), gl(end + forward * (L * 0.75) + side * (L * 0.15)),
+                               gl(end + forward * L), gl(end + forward * (L * 0.75) - side * (L * 0.15))});
 
+    const glm::vec4 pink(1.f, 0.3f, 1.f, 1.f), pale(1.f, 0.75f, 1.f, 1.f);
     OpenGLContent* content = app_->getGLPipeline()->getContent();
     content->SetCurrentView(sim_->getTrackball());
     GLint guiVertexArray;
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &guiVertexArray);
-    content->DrawPrimitives(PrimitiveType::LINES, &lines, glm::vec4(1.f, 0.3f, 1.f, 1.f));
+    content->DrawPrimitives(PrimitiveType::LINES, &now, pink);
+    if(!later.empty())
+        content->DrawPrimitives(PrimitiveType::LINES, &later, pale);
     OpenGLState::BindVertexArray(guiVertexArray);
 
-    Scalar yaw, pitch, roll;
-    pose.getBasis().getEulerYPR(yaw, pitch, roll);
-    char buf[64];
-    snprintf(buf, sizeof(buf), "waypoint (depth %.2f, yaw %.0f)", (double)w.getZ(), yaw * 180.0 / M_PI);
-    app_->getGUI()->DoLabel(sx - 6.f, sy - 9.f, "X", glm::vec4(1.f, 0.3f, 1.f, 1.f), 1.4f);
-    app_->getGUI()->DoLabel(sx - 20.f, sy + 10.f, buf, glm::vec4(1.f, 0.6f, 1.f, 1.f), 0.9f); // below, clear of the arrow
+    for(size_t i = route.size(); i-- > 0;)
+    {
+        float sx, sy;
+        if(!ToScreen(route[i].getOrigin(), sx, sy))
+            continue;
+        app_->getGUI()->DoLabel(sx - 6.f, sy - 9.f, i == 0 ? "X" : "o", i == 0 ? pink : pale, i == 0 ? 1.4f : 1.f);
+        if(i > 0)
+            continue;
+        char buf[64];
+        if(route.size() > 1)
+            snprintf(buf, sizeof(buf), "waypoint (depth %.2f), %zu more", (double)w.getZ(), route.size() - 1);
+        else
+        {
+            Scalar yaw, pitch, roll;
+            route[i].getBasis().getEulerYPR(yaw, pitch, roll);
+            snprintf(buf, sizeof(buf), "last waypoint (depth %.2f, yaw %.0f)", (double)w.getZ(), yaw * 180.0 / M_PI);
+        }
+        app_->getGUI()->DoLabel(sx - 20.f, sy + 10.f, buf, glm::vec4(1.f, 0.6f, 1.f, 1.f), 0.9f); // below, clear of the arrow
+    }
 }
 
 void SceneEditor::DrawLandmarkFrames()
@@ -1173,7 +1201,7 @@ void SceneEditor::DoHUD()
     if(debugView_)
     {
         DrawLandmarkFrames();
-        DrawWaypoint();
+        DrawRoute();
     }
     IMGUI* gui = app_->getGUI();
     SceneLandmarks& landmarks = sim_->getLandmarks();
@@ -1189,7 +1217,7 @@ void SceneEditor::DoHUD()
         id.item = 10;
         landmarks.setPublishing(gui->DoCheckBox(id, x + 5.f, 35.f, w - 10.f, landmarks.isPublishing(), "Publish landmarks"));
         id.item = 13;
-        debugView_ = gui->DoCheckBox(id, x + 5.f, 55.f, w - 10.f, debugView_, "Debug view (waypoint, frames)");
+        debugView_ = gui->DoCheckBox(id, x + 5.f, 55.f, w - 10.f, debugView_, "Debug view (route, frames)");
         DrawProfileMenu(x, 83.f, w);
         return;
     }
@@ -1450,7 +1478,7 @@ void SceneEditor::DrawPanel()
     landmarks.setPublishing(gui->DoCheckBox(id, x + 5.f, y, w - 10.f, landmarks.isPublishing(), "Publish landmarks"));
     y += 20.f;
     id.item = 13;
-    debugView_ = gui->DoCheckBox(id, x + 5.f, y, w - 10.f, debugView_, "Debug view (waypoint, frames)");
+    debugView_ = gui->DoCheckBox(id, x + 5.f, y, w - 10.f, debugView_, "Debug view (route, frames)");
     y += 20.f;
     DrawProfileMenu(x, y, w);
     y += 45.f;
