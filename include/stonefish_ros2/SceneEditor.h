@@ -113,7 +113,7 @@ namespace sf
         void DrawOverlay();
         void DrawPanel();
         void DrawProfileMenu(float x, float y, float w);
-        void DrawWaypoint();
+        void DrawRoute();
         void DrawLandmarkFrames();
         void SetStatus(const std::string& text);
 

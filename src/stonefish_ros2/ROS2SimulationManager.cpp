@@ -180,12 +180,23 @@ SceneLandmarks& ROS2SimulationManager::getLandmarks()
 
 void ROS2SimulationManager::SubscribeWaypoint(const std::string& topic)
 {
-    // The waypoint is published in the odom frame, see OdomToSim
+    // Both are published in the odom frame, see OdomToSim
+    auto toTransform = [](const geometry_msgs::msg::Pose& p) {
+        return Transform(Quaternion(p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w), Vector3(p.position.x, p.position.y, p.position.z));
+    };
     waypointSub_ = nh_->create_subscription<vortex_msgs::msg::Waypoint>(topic, rclcpp::QoS(10).best_effort(),
-        [this](const vortex_msgs::msg::Waypoint::SharedPtr msg) {
+        [this, toTransform](const vortex_msgs::msg::Waypoint::SharedPtr msg) {
             std::lock_guard<std::mutex> lock(waypointMutex_);
-            const auto& q = msg->pose.orientation;
-            newestWaypoint_ = Transform(Quaternion(q.x, q.y, q.z, q.w), Vector3(msg->pose.position.x, msg->pose.position.y, msg->pose.position.z));
+            if(!hasRoute_)
+                newestRoute_ = {toTransform(msg->pose)};
+        });
+    routeSub_ = nh_->create_subscription<nav_msgs::msg::Path>(topic + "/route", rclcpp::QoS(10).reliable(),
+        [this, toTransform](const nav_msgs::msg::Path::SharedPtr msg) {
+            std::lock_guard<std::mutex> lock(waypointMutex_);
+            hasRoute_ = true;
+            newestRoute_.clear();
+            for(const auto& p : msg->poses)
+                newestRoute_.push_back(toTransform(p.pose));
         });
 }
 
@@ -232,33 +243,31 @@ bool ROS2SimulationManager::WritePremap(const std::string& path)
     return true;
 }
 
-bool ROS2SimulationManager::getWaypoint(Transform& pose)
+std::vector<Transform> ROS2SimulationManager::getRoute(std::optional<Vector3>& vehicle)
 {
     std::lock_guard<std::mutex> lock(waypointMutex_);
-    if(!newestWaypoint_)
-        return false;
-    Transform toSim = OdomToSim();
-    // The next waypoint often comes before the drone is at this one (corners are cut, the aim is
-    // corrected). This one stays until it is reached, or the drone has been closest and moves away.
     Robot* robot = getRobot(mapFrame_.substr(0, mapFrame_.rfind('/')));
-    if(waypoint_ && robot != nullptr)
+    if(robot != nullptr)
+        vehicle = robot->getTransform().getOrigin();
+    // The same route sent again with its points a bit further on (the prop was seen better) slides
+    // there, another one is shown at once
+    bool same = route_.size() == newestRoute_.size();
+    for(size_t i = 0; same && i < route_.size(); ++i)
+        same = route_[i].getOrigin().distance(newestRoute_[i].getOrigin()) < 0.5; // [m]
+    if(!same)
+        route_ = newestRoute_;
+    double now = nh_->get_clock()->now().seconds();
+    Scalar k = 1.0 - std::exp(std::min(0.0, 3.0 * (routeDrawn_ - now)));
+    routeDrawn_ = now;
+    Transform toSim = OdomToSim();
+    std::vector<Transform> out;
+    for(size_t i = 0; i < route_.size(); ++i)
     {
-        Vector3 at = robot->getTransform().getOrigin();
-        Scalar left = at.distance(toSim * waypoint_->getOrigin());
-        closest_ = std::min(closest_, left);
-        bool samePlace = waypoint_->getOrigin().distance(newestWaypoint_->getOrigin()) < 0.05;
-        bool atNewest = at.distance(toSim * newestWaypoint_->getOrigin()) < 0.3;
-        if(left > 0.15 && left < closest_ + 0.3 && !samePlace && !atNewest) // [m]
-        {
-            pose = toSim * *waypoint_;
-            return true;
-        }
+        route_[i].setOrigin(route_[i].getOrigin().lerp(newestRoute_[i].getOrigin(), k));
+        route_[i].setRotation(route_[i].getRotation().slerp(newestRoute_[i].getRotation(), k));
+        out.push_back(toSim * route_[i]);
     }
-    if(!waypoint_ || waypoint_->getOrigin() != newestWaypoint_->getOrigin())
-        closest_ = BT_LARGE_FLOAT;
-    waypoint_ = newestWaypoint_;
-    pose = toSim * *waypoint_;
-    return true;
+    return out;
 }
 
 Transform ROS2SimulationManager::OdomToSim()

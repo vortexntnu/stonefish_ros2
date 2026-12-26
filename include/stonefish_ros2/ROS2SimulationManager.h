@@ -36,6 +36,7 @@
 #include "geometry_msgs/msg/vector3.hpp"
 #include "geometry_msgs/msg/transform.hpp"
 #include "nav_msgs/msg/odometry.hpp"
+#include "nav_msgs/msg/path.hpp"
 #include "sensor_msgs/msg/image.hpp"
 #include "sensor_msgs/msg/camera_info.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
@@ -133,10 +134,10 @@ namespace sf
         std::map<std::string, rclcpp::SubscriptionBase::SharedPtr>& getSubscribers();
         SceneLandmarks& getLandmarks();
         SceneLaunchers& getLaunchers();
-        //! Shows the waypoint the vehicle is going to (<ros_waypoint topic=""/>).
+        //! Shows the waypoint the vehicle is going to (<ros_waypoint topic=""/>), and the ones after it from topic/route.
         void SubscribeWaypoint(const std::string& topic);
-        //! The latest waypoint pose, where the drone will really go, until it has been there; false if none has been received.
-        bool getWaypoint(Transform& pose);
+        //! The waypoints still to come, where the drone will really go. vehicle: the drone's position, if it is known.
+        std::vector<Transform> getRoute(std::optional<Vector3>& vehicle);
         //! Shows the landmark server's frames (<ros_landmark_frames map_frame="" world_frame=""/>):
         //! every frame on /tf that hangs off map_frame or world_frame, put into world_frame (odom, the
         //! simulator's world frame).
@@ -205,9 +206,10 @@ namespace sf
         std::unique_ptr<SceneLandmarks> landmarks_;
         std::unique_ptr<SceneLaunchers> launchers_;
         rclcpp::Subscription<vortex_msgs::msg::Waypoint>::SharedPtr waypointSub_;
-        std::optional<Transform> newestWaypoint_;
-        std::optional<Transform> waypoint_;       //!< the one drawn
-        Scalar closest_ = BT_LARGE_FLOAT;         //!< [m] the drone has been to it
+        rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr routeSub_;
+        bool hasRoute_ = false;                   //!< else the waypoint alone is the route
+        std::vector<Transform> newestRoute_, route_; //!< in odom: received, and drawn
+        double routeDrawn_ = 0;                   //!< [s] when
         std::mutex waypointMutex_;
         Vector3 startPosition_;
         Scalar startYaw_ = 0;
